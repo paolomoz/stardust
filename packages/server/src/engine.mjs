@@ -117,6 +117,8 @@ export async function createEngine({ storage, env, host, onReport = (r) => conso
     // the text of an answer entry
     async answer(convId, entryId) { const conv = await conversationOf(convId); if (!conv || entryId == null) return ''; const { items } = await conv.entries({ minEntryId: entryId, maxEntryId: entryId, order: 'ascending' }, 1, undefined, BG); const m = items?.[0]?.model?.[0];
       return (m?.content || []).filter((x) => x.type === 'text').map((x) => x.text).join(' ').trim(); },
+    // what a thread's run wrote so far, where it runs (the host's feed)
+    progress: (key, since) => host.progress?.(key, since) ?? null,
     close: () => harness.close(BG),
   };
   host.attach?.(api); return api;

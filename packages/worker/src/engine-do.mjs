@@ -35,6 +35,7 @@ export function engineDurableObject(baseEnv = {}) {
     async tools(id) { return (await this.engine()).tools(id); }
     async wait(id) { return (await this.engine()).wait(id); }
     async answer(conv, id) { return (await this.engine()).answer(conv, id); }
+    async progress(key, since) { return (await this.engine()).progress(key, since); }
     async alarm() { await this.engine(); await this.keepAwake(); }
   };
 }

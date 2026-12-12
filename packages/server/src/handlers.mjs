@@ -117,6 +117,12 @@ const locks = new Map();
 const locked = (key, fn) => { const run = (locks.get(key) || Promise.resolve()).then(fn, fn); locks.set(key, run.catch(() => {})); return run; };
 export function engineHost(store, env = {}) {
   const ctxOf = (doc) => ({ store, env, space: doc.space || '' });
+  // What each thread's run wrote, in memory where the engine runs, for the request that follows it (progress): read by RPC on a Worker,
+  // since the thread in KV can be read stale from another location for up to a minute. Lost with an eviction: the request then reads KV.
+  const feed = new Map(); const keyOf = (o) => `${o.space || ''}|${o.pageId}|${o.threadId}`;
+  const wrote = (o, entry, thread, doneSub = null) => { const k = keyOf(o); const f = feed.get(k) || { seq: 0, items: [], doneSub: null }; if (entry) { f.seq += 1; f.items = [...f.items, { seq: f.seq, entry }].slice(-200); }
+    if (thread) f.thread = thread; if (doneSub != null) f.doneSub = doneSub; feed.set(k, f); };
+  const progress = (o, since = 0) => { const f = feed.get(keyOf(o)); return f ? { items: f.items.filter((i) => i.seq > since), seq: f.seq, thread: f.thread || null, doneSub: f.doneSub } : null; };
   const pack = async (doc) => (doc.packKey ? store.get(doc.packKey) : null);
   const made = (doc, kind, args, callId) => locked(`${doc.space}|${doc.pageId}|${doc.threadId}`, async () => {
     const ctx = ctxOf(doc); const threads = await loadThreads(ctx, doc.pageId); const t = threads.find((x) => x.id === doc.threadId); if (!t) return { text: 'The thread is gone: nothing was made.' };
@@ -140,7 +146,7 @@ export function engineHost(store, env = {}) {
     const e = { id: mkId('e'), author: 'stardust', text: words(kind === 'look' ? `${reach.look.class}: ${note}` : note, kind === 'page' ? 30 : 45), at: now(),
       proposal: { id: mkId('p'), ops: ck.ops, note: words(note, 30), ...(reach ? { reach } : {}), callId, shown: true }, ...(ck.fixed.length || ck.findings.length ? { checks: { fixed: ck.fixed.slice(0, 20), findings: ck.findings.slice(0, 5) } } : {}) };
     if (same.length) { e.proposal.replaces = same.map((x) => x.proposal.id); for (const x of same) { x.proposal.replacedBy = e.proposal.id; x.proposal.shown = false; } }
-    t.entries.push(e); await saveThreads(ctx, doc.pageId, threads);
+    t.entries.push(e); await saveThreads(ctx, doc.pageId, threads); wrote(doc, e, t);
     if (reach && /^(block|variant|style)$/.test(reach.level)) { const off = new Set(same.map((x) => x.proposal.id));
       await siteEdit(ctx, doc.url, (l) => [...l.map((c) => (off.has(c.proposalId) ? { ...c, shown: false } : c)), { proposalId: e.proposal.id, threadId: t.id, page: doc.pageId, pageUrl: clip(doc.url, 400), ...siteReach(reach), ops: e.proposal.ops, note: e.proposal.note, shown: true, at: now() }]); }
     const what = kind === 'look' ? `Look "${reach.look.class}" ${same.length ? 'revised' : 'made'}, scoped to .${doc.block}.${reach.look.class}` : `Change made${same.length ? `, taking the place of ${same.length} earlier change${same.length === 1 ? '' : 's'}` : ''}`;
@@ -149,12 +155,12 @@ export function engineHost(store, env = {}) {
   let engine = null;
   const started = async (doc, ids) => { const ctx = ctxOf(doc); const run = { pageId: doc.pageId, threadId: doc.threadId, space: doc.space || '', kind: doc.kind || 'canvas', ...ids };
     await locked('engine:runs', async () => { const runs = (await store.get('engine:runs')) || []; await store.put('engine:runs', [...runs.filter((r) => r.sub !== ids.sub), run]); });
-    return engineSettle(ctx, engine, run); };
-  return { pack, made, contractText, designFor, attach: (e) => { engine = e; }, started };
+    return engineSettle(ctx, engine, run, (entry, thread) => wrote(run, entry, thread, run.sub)); };
+  return { pack, made, contractText, designFor, attach: (e) => { engine = e; }, started, progress };
 }
 // A run settled: its answer becomes the thread's closing entry and the thread is no longer working. Called when the run settles, and for
 // every run left open when the host starts again (the run itself goes on in the engine). Idempotent.
-export async function engineSettle(ctx, engine, { pageId, threadId, conv, sub, kind = 'canvas' }) {
+export async function engineSettle(ctx, engine, { pageId, threadId, conv, sub, kind = 'canvas' }, onSettled = null) {
   // the wait is outside the thread's lock: the run's tools write under it while it goes on
   const s = await engine.wait(sub); if (!s) return null;
   const said = s.status === 'done' ? await engine.answer(conv, s.answer).catch(() => '') : '';
@@ -164,7 +170,7 @@ export async function engineSettle(ctx, engine, { pageId, threadId, conv, sub, k
     // or a run that stopped, still gets its entry); on a canvas the closing answer sums up its looks
     const since = ft.entries.length - 1 - [...ft.entries].reverse().findIndex((x) => x.author === 'designer'); const changed = ft.entries.slice(since + 1).some((x) => x.proposal?.callId);
     const e = kind === 'page' && changed && s.status === 'done' ? null : { id: mkId('e'), author: 'stardust', text: words(said || (s.status === 'done' ? 'Done.' : `Stopped before an answer (${s.reason || s.status}).`), 60), at: now() };
-    if (e) ft.entries.push(e); ft.engine = { ...(ft.engine || {}), conv, sub, done: true }; await saveThreads(ctx, pageId, threads); return { entry: e, thread: ft }; });
+    if (e) ft.entries.push(e); ft.engine = { ...(ft.engine || {}), conv, sub, done: true }; await saveThreads(ctx, pageId, threads); onSettled?.(e, ft); return { entry: e, thread: ft }; });
   await locked('engine:runs', async () => { await ctx.store.put('engine:runs', ((await ctx.store.get('engine:runs')) || []).filter((r) => r.sub !== sub)); });
   return out;
 }
@@ -190,12 +196,16 @@ async function* engineStream(ctx, pid, t, text, { kind, doc, input, target, fall
   const queue = []; const calls = new Set(); const poll = async () => { for (const tc of await ctx.engine.tools(r.convId).catch(() => [])) if (!calls.has(tc.callId)) { calls.add(tc.callId); queue.push({ type: 'tool', label: TOOL_LABEL[tc.name] || tc.name }); } };
   // the request follows the thread until the engine marks the run done (it settles it where it runs)
   const seen = new Set(t.entries.map((e) => e.id)); let done = false; let last = null; const t0 = Date.now();
-  const fresh = async function* () { const ft = (await loadThreads(ctx, pid)).find((x) => x.id === t.id); if (ft?.engine?.done && ft.engine.sub === r.subId) done = true;
+  // what the run wrote: from the engine's feed (where it runs: current), else the thread in KV (a Worker may read it stale for a while)
+  const key = { space: ctx.space || '', pageId: pid, threadId: t.id }; let since = 0, n = 0;
+  const fresh = async function* () { n += 1; const p = await Promise.resolve(ctx.engine.progress?.(key, since)).catch(() => null);
+    if (p) { since = p.seq; if (p.doneSub === r.subId) done = true; for (const { entry } of p.items) if (!seen.has(entry.id)) { seen.add(entry.id); if (entry.proposal) last = entry; yield { type: 'result', entry, thread: p.thread }; } if (n % 6) return; }
+    const ft = (await loadThreads(ctx, pid)).find((x) => x.id === t.id); if (ft?.engine?.done && ft.engine.sub === r.subId) done = true;
     for (const e of ft?.entries || []) if (!seen.has(e.id)) { seen.add(e.id); if (e.proposal) last = e; yield { type: 'result', entry: e, thread: ft }; } };
   while (!done && Date.now() - t0 < 15 * 60000) { await sleep(500); await poll(); while (queue.length) yield queue.shift(); yield* fresh(); }
   while (queue.length) yield queue.shift();
   console.log(`[engine] ${pid} ${t.id} ${kind} settled in ${Math.round((Date.now() - t0) / 1000)} s · ${calls.size} tool calls`);
-  if (last) { const threads = await loadThreads(ctx, pid); const tt = threads.find((x) => x.id === t.id); const le = tt?.entries.find((e) => e.id === last.id);
+  if (last) { const threads = await loadThreads(ctx, pid); let tt = threads.find((x) => x.id === t.id); if (!tt?.entries.some((e) => e.id === last.id)) { const p = await Promise.resolve(ctx.engine.progress?.(key, 0)).catch(() => null); if (p?.thread) { const i = threads.findIndex((x) => x.id === t.id); if (i >= 0) threads[i] = p.thread; tt = p.thread; } } const le = tt?.entries.find((e) => e.id === last.id);
     if (le) { const tn = await tunerStep(ctx, pid, tt, threads, le, { text, target, reach: le.proposal.reach || null }); if (tn) yield tn; } }
 }
 // a block's canvas on the engine: what the canvas knows (the block as rendered, its CSS, its looks)

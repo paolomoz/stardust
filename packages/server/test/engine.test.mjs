@@ -54,7 +54,7 @@ function fakeEngine(host, plan) { const subs = new Map(); let n = 0;
       host.started(o.doc, { conv: 7, sub: id }); // as createEngine does once it submitted
       return { convId: 7, subId: id }; },
     tools: async () => [{ callId: 'c1', name: 'read_block' }],
-    wait: async (id) => subs.get(id) ?? null, answer: async () => 'Two looks, one axis each.' }; }
+    wait: async (id) => subs.get(id) ?? null, answer: async () => 'Two looks, one axis each.', progress: (k, since) => host.progress(k, since) }; }
 
 describe('a canvas reply on the engine', () => {
   test('streams each look as its tool writes it, then the closing answer; the thread\'s run is kept and settled', async () => {
@@ -82,6 +82,14 @@ describe('a canvas reply on the engine', () => {
     const a = await engineSettle(ctx, engine, { pageId: PID, threadId: 't_1', conv: 7, sub: 1 }); const b = await engineSettle(ctx, engine, { pageId: PID, threadId: 't_1', conv: 7, sub: 1 });
     assert.equal(a.entry.text, 'Done after the restart.'); assert.equal(b, null); const st = (await stored(ctx))[0]; assert.equal(st.entries.filter((e) => e.text === 'Done after the restart.').length, 1); assert.equal(st.engine.done, true); });
 });
+
+test('the request follows the run from the engine\'s feed even when the thread in KV is behind (a Worker reading another location)', async () => {
+  const ctx = makeCtx({ seed: { [THREADS_KEY]: [{ ...thread(), entries: [] }] } }); const host = engineHost(ctx.store);
+  const engine = fakeEngine(host, [{ kind: 'look', args: { class: 'rows', note: 'Rows.', css: '.cards ul { display: block; }' } }]); host.attach(engine);
+  // the request's own view of the store is stuck before the run: it reads threads from a copy that never sees the engine's writes
+  const stale = JSON.parse(JSON.stringify(await ctx.store.get(THREADS_KEY))); const reqCtx = { ...ctx, store: { get: async (k) => (k === THREADS_KEY ? stale : ctx.store.get(k)), put: ctx.store.put.bind(ctx.store) }, engine, waitUntil: () => {} };
+  const events = await quiet(async () => { const r = await post(reqCtx, 'reply', { threadId: 't_1', text: 'a new variant', target: { html: '<div class="cards"></div>' }, reach: { level: 'block', block: 'cards', canvas: 'cards', own: [], looks: [] } }); const ev = []; for await (const e of r.stream) ev.push(e); await r.job; return ev; });
+  assert.deepEqual(events.filter((e) => e.type === 'result').map((e) => e.entry.text), ['rows: Rows.', 'Two looks, one axis each.']); });
 
 describe('page replies on the engine (phase 2b)', () => {
   const PAGE_DOC = { threadId: 't_1', pageId: PID, url: URL_ATTEND, space: '', block: null, reach: null, packKey: null, mine: [] };
