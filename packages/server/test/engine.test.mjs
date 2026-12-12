@@ -82,3 +82,31 @@ describe('a canvas reply on the engine', () => {
     const a = await engineSettle(ctx, engine, { pageId: PID, threadId: 't_1', conv: 7, sub: 1 }); const b = await engineSettle(ctx, engine, { pageId: PID, threadId: 't_1', conv: 7, sub: 1 });
     assert.equal(a.entry.text, 'Done after the restart.'); assert.equal(b, null); const st = (await stored(ctx))[0]; assert.equal(st.entries.filter((e) => e.text === 'Done after the restart.').length, 1); assert.equal(st.engine.done, true); });
 });
+
+describe('page replies on the engine (phase 2b)', () => {
+  const PAGE_DOC = { threadId: 't_1', pageId: PID, url: URL_ATTEND, space: '', block: null, reach: null, packKey: null, mine: [] };
+  test('a change is the patch through the server: scoped, checked, titled; c-labels it replaces are switched off', async () => {
+    const t = { ...thread(), entries: [...thread().entries, { id: 'e_s1', author: 'stardust', text: 'Warmer.', at: 'x', proposal: { id: 'p_old', ops: [{ op: 'style', css: '.hero { color: red; }' }], shown: true } }] };
+    const ctx = makeCtx({ seed: { [THREADS_KEY]: [t] } }); const host = engineHost(ctx.store);
+    const r = await host.made({ ...PAGE_DOC, mine: [{ label: 'c1', id: 'p_old' }] }, 'page', { note: 'A softer warm.', patch: JSON.stringify({ ops: [{ op: 'style', css: '.hero { color: orange; }' }] }), replaces: 'c1', title: 'Warmer hero.' }, 'k1');
+    assert.match(r.text, /taking the place of 1 earlier change/);
+    const st = (await stored(ctx))[0]; const [old, neu] = st.entries.filter((e) => e.proposal).map((e) => e.proposal);
+    assert.equal(old.replacedBy, neu.id); assert.equal(old.shown, false); assert.deepEqual(neu.replaces, ['p_old']); assert.equal(st.title, 'Warmer hero'); assert.equal(st.entries.at(-1).text, 'A softer warm.'); });
+  test('a patch that is not JSON, or has no ops, changes nothing and says why', async () => {
+    const ctx = makeCtx({ seed: { [THREADS_KEY]: [thread()] } }); const host = engineHost(ctx.store);
+    assert.match((await host.made(PAGE_DOC, 'page', { note: 'x', patch: '{ops:' }, 'k1')).text, /not valid JSON/);
+    assert.match((await host.made(PAGE_DOC, 'page', { note: 'x', patch: '{"ops":[]}' }, 'k2')).text, /no ops/);
+    assert.equal((await stored(ctx))[0].entries.filter((e) => e.proposal).length, 0); });
+  test('a reply off the canvas goes to the engine with the one-call rules (answer as a tool) and the page\'s context; references keep the one call', async () => {
+    const ctx = makeCtx({ seed: { [THREADS_KEY]: [{ ...thread(), selector: '.hero h1', entries: [] }] }, llm: { providers: { claude: { via: 'stub' } }, messages: { stream() { throw new Error('the one call was used'); }, async create() { return { content: [{ type: 'text', text: '{"tuners":[],"none":"x"}' }], usage: {}, stop_reason: 'end_turn' }; } } } });
+    const host = engineHost(ctx.store); const engine = fakeEngine(host, [{ kind: 'page', args: { note: 'Bigger title.', patch: '{"ops":[{"op":"style","css":".hero h1 { font-size: 64px; }"}]}' } }]); host.attach(engine); ctx.engine = engine; ctx.waitUntil = () => {};
+    const events = await quiet(async () => { const r = await post(ctx, 'reply', { threadId: 't_1', text: 'make the title bigger', agent: 'stardust', target: { selector: '.hero h1', html: '<h1>Hi</h1>', css: 'h1 { font-size: 40px; }' } }); const ev = []; for await (const e of r.stream) ev.push(e); await r.job; return ev; });
+    const call = engine.calls[0]; assert.equal(call.kind, 'page'); assert.match(call.doc.system, /call change once/); assert.doesNotMatch(call.doc.system, /<patch>…JSON…<\/patch>/);
+    assert.match(typeof call.input === 'string' ? call.input : JSON.stringify(call.input), /Designer now says: make the title bigger/);
+    assert.deepEqual(events.filter((e) => e.type === 'result').map((e) => e.entry.text), ['Bigger title.'], 'on a page the change says what was done: no closing words repeating it'); });
+  test('an engine that cannot start a run: a page reply falls back to the one call', async () => {
+    const llm = { providers: { claude: { via: 'stub' } }, messages: { stream() { return { async* [Symbol.asyncIterator]() { yield { type: 'content_block_delta', delta: { type: 'text_delta', text: '<note>One call.</note>' } }; }, finalMessage: async () => ({ stop_reason: 'end_turn', model: 'stub', usage: {} }) }; }, async create() { return { content: [{ type: 'text', text: '{"tuners":[],"none":"x"}' }], usage: {}, stop_reason: 'end_turn' }; } } };
+    const ctx = makeCtx({ seed: { [THREADS_KEY]: [{ ...thread(), entries: [] }] }, llm }); ctx.engine = { start: async () => { throw new Error('the object is away'); } };
+    const events = await quiet(async () => { const r = await post(ctx, 'reply', { threadId: 't_1', text: 'x', agent: 'stardust', target: { html: '<h1></h1>' } }); const ev = []; for await (const e of r.stream) ev.push(e); await r.job; return ev; });
+    assert.equal(events.find((e) => e.type === 'result')?.entry.text, 'One call.'); assert.ok(!events.some((e) => e.type === 'error')); });
+});
