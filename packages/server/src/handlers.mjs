@@ -115,8 +115,10 @@ const reachOf = (r, { fresh = false } = {}) => { if (!r || typeof r !== 'object'
 // calls tools in parallel); a call replayed after a restart finds its entry by its call id instead of making a second one.
 const locks = new Map();
 const locked = (key, fn) => { const run = (locks.get(key) || Promise.resolve()).then(fn, fn); locks.set(key, run.catch(() => {})); return run; };
-export function engineHost(store, env = {}) {
-  const ctxOf = (doc) => ({ store, env, space: doc.space || '' });
+// runs: where the list of open runs is kept (default the store; a Worker's Durable Object passes its own storage, strongly consistent, since
+// a stale read of KV right after a restart could drop runs from the list and leave them unsettled)
+export function engineHost(store, env = {}, { runs = store } = {}) {
+  const ctxOf = (doc) => ({ store, env, space: doc.space || '', runs });
   // What each thread's run wrote, in memory where the engine runs, for the request that follows it (progress): read by RPC on a Worker,
   // since the thread in KV can be read stale from another location for up to a minute. Lost with an eviction: the request then reads KV.
   const feed = new Map(); const keyOf = (o) => `${o.space || ''}|${o.pageId}|${o.threadId}`;
@@ -154,7 +156,7 @@ export function engineHost(store, env = {}) {
   // the engine it serves (createEngine attaches itself), and a run it started: kept in the host's list of open runs, settled when it ends
   let engine = null;
   const started = async (doc, ids) => { const ctx = ctxOf(doc); const run = { pageId: doc.pageId, threadId: doc.threadId, space: doc.space || '', kind: doc.kind || 'canvas', ...ids };
-    await locked('engine:runs', async () => { const runs = (await store.get('engine:runs')) || []; await store.put('engine:runs', [...runs.filter((r) => r.sub !== ids.sub), run]); });
+    await locked('engine:runs', async () => { const open = (await runs.get('engine:runs')) || []; await runs.put('engine:runs', [...open.filter((r) => r.sub !== ids.sub), run]); });
     return engineSettle(ctx, engine, run, (entry, thread) => wrote(run, entry, thread, run.sub)); };
   return { pack, made, contractText, designFor, attach: (e) => { engine = e; }, started, progress };
 }
@@ -171,7 +173,7 @@ export async function engineSettle(ctx, engine, { pageId, threadId, conv, sub, k
     const since = ft.entries.length - 1 - [...ft.entries].reverse().findIndex((x) => x.author === 'designer'); const changed = ft.entries.slice(since + 1).some((x) => x.proposal?.callId);
     const e = kind === 'page' && changed && s.status === 'done' ? null : { id: mkId('e'), author: 'stardust', text: words(said || (s.status === 'done' ? 'Done.' : `Stopped before an answer (${s.reason || s.status}).`), 60), at: now() };
     if (e) ft.entries.push(e); ft.engine = { ...(ft.engine || {}), conv, sub, done: true }; await saveThreads(ctx, pageId, threads); onSettled?.(e, ft); return { entry: e, thread: ft }; });
-  await locked('engine:runs', async () => { await ctx.store.put('engine:runs', ((await ctx.store.get('engine:runs')) || []).filter((r) => r.sub !== sub)); });
+  const runs = ctx.runs || ctx.store; await locked('engine:runs', async () => { await runs.put('engine:runs', ((await runs.get('engine:runs')) || []).filter((r) => r.sub !== sub)); });
   return out;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -222,7 +224,7 @@ function engineReply(ctx, page, body, t, text, o) { const pid = page.id;
 // the one-call request's content (text, and the screenshot as Anthropic's image block) as Pi's input
 const piInput = (u) => (typeof u === 'string' ? u : (u || []).map((b) => (b.type === 'image' ? { type: 'image', data: b.source?.data || '', mimeType: b.source?.media_type || 'image/jpeg' } : { type: 'text', text: String(b.text || '') })));
 // the host starts again: the runs it left open settle as they finish
-export async function engineResume(store, env, engine) { for (const r of (await store.get('engine:runs')) || []) if (r.sub != null) engineSettle({ store, env, space: r.space || '' }, engine, r).catch((e) => console.error('[engine] settle', e?.message || e)); }
+export async function engineResume(store, env, engine, { runs = store } = {}) { for (const r of (await runs.get('engine:runs')) || []) if (r.sub != null) engineSettle({ store, env, space: r.space || '', runs }, engine, r).catch((e) => console.error('[engine] settle', e?.message || e)); }
 
 // A new look from the answer: its class (the model's <look class>, else the request's title as a class), never the block's name, a look it has
 // or the classes it starts from (a clash takes -2, -3…, in the CSS too); its CSS only: a look is the block's stylesheet, and words, images and
